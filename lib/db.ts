@@ -216,3 +216,72 @@ export async function clearLevelRecords(level: Level) {
   await ensureDb();
   await db.records.where("level").equals(level).delete();
 }
+
+// ---------------- 进度备份（导出 / 导入） ----------------
+
+const BACKUP_VERSION = 1;
+
+export interface ProgressBackup {
+  version: number;
+  exportedAt: string;
+  records: WordRecord[];
+}
+
+/** 导出全部学习记录（含两个词库），用于换设备 / 迁移到线上网站 */
+export async function exportProgress(): Promise<ProgressBackup> {
+  await ensureDb();
+  const records = await db.records.toArray();
+  return { version: BACKUP_VERSION, exportedAt: new Date().toISOString(), records };
+}
+
+const VALID_STATUS: WordStatus[] = [
+  "pending_learn",
+  "learning",
+  "mastered",
+  "forgotten",
+];
+
+/**
+ * 导入备份记录。
+ * mode: "merge" 合并（同 id 覆盖，保留其余）；"replace" 先清空再写入
+ */
+export async function importProgress(
+  data: unknown,
+  mode: "merge" | "replace"
+): Promise<number> {
+  await ensureDb();
+  const backup = data as Partial<ProgressBackup> | null;
+  if (!backup || !Array.isArray(backup.records)) {
+    throw new Error("备份文件格式不正确");
+  }
+
+  const valid: WordRecord[] = [];
+  for (const raw of backup.records as unknown as Record<string, unknown>[]) {
+    if (!raw || typeof raw.id !== "string" || !raw.id) continue;
+    valid.push({
+      id: raw.id,
+      level: raw.level === "junior" ? "junior" : "senior",
+      status: VALID_STATUS.includes(raw.status as WordStatus)
+        ? (raw.status as WordStatus)
+        : "learning",
+      learnedDate:
+        typeof raw.learnedDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(raw.learnedDate)
+          ? raw.learnedDate
+          : todayStr(),
+      reviewCount:
+        typeof raw.reviewCount === "number" && raw.reviewCount >= 0
+          ? raw.reviewCount
+          : 0,
+      batchId: typeof raw.batchId === "number" ? raw.batchId : undefined,
+      updatedAt: typeof raw.updatedAt === "number" ? raw.updatedAt : Date.now(),
+    });
+  }
+
+  if (valid.length === 0) throw new Error("备份文件里没有可导入的学习记录");
+
+  await db.transaction("rw", db.records, async () => {
+    if (mode === "replace") await db.records.clear();
+    await db.records.bulkPut(valid);
+  });
+  return valid.length;
+}

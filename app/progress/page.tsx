@@ -1,12 +1,21 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { db, ensureDb, clearLevelRecords, todayStr, type WordRecord, type WordStatus } from "@/lib/db";
+import {
+  db,
+  ensureDb,
+  clearLevelRecords,
+  exportProgress,
+  importProgress,
+  todayStr,
+  type WordRecord,
+  type WordStatus,
+} from "@/lib/db";
 import { getWords, getWordMap, type Word } from "@/lib/words";
 import { playAudio } from "@/lib/speech";
 import { useLevel } from "@/components/useLevel";
-import { ChevronDown, ChevronUp, Download } from "lucide-react";
+import { ChevronDown, ChevronUp, Download, Upload } from "lucide-react";
 
 type ExportType = "en" | "zh" | "both";
 
@@ -163,6 +172,51 @@ export default function ProgressPage() {
     setOpenBatch(null);
   };
 
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [importing, setImporting] = useState(false);
+
+  // 导出全部进度为 JSON 备份文件
+  const handleExport = async () => {
+    const backup = await exportProgress();
+    if (backup.records.length === 0) {
+      window.alert("还没有任何学习记录可以导出");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `单词学习进度_${todayStr()}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  // 导入 JSON 备份：可选合并或覆盖
+  const handleImportFile = async (file: File) => {
+    setImporting(true);
+    try {
+      const text = await file.text();
+      const json = JSON.parse(text);
+      const count = Array.isArray(json?.records) ? json.records.length : 0;
+      if (count === 0) throw new Error("备份文件里没有可导入的学习记录");
+      const merge = window.confirm(
+        `备份包含 ${count} 条记录。\n\n点击「确定」= 合并（保留现有记录，同名单词以备份为准）\n点击「取消」= 覆盖（先清空全部记录再导入）`
+      );
+      const n = await importProgress(json, merge ? "merge" : "replace");
+      window.alert(`导入成功，共 ${n} 条学习记录`);
+      setOpenBatch(null);
+    } catch (e) {
+      window.alert(`导入失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setImporting(false);
+      if (fileRef.current) fileRef.current.value = "";
+    }
+  };
+
   const groups = data?.groups;
   const wordMap = useMemo(() => getWordMap(level), [level]);
 
@@ -271,6 +325,41 @@ export default function ProgressPage() {
           </div>
         );
       })}
+
+      {/* 进度备份：导出 / 导入 */}
+      <div className="rounded-2xl bg-white p-5 shadow">
+        <h2 className="text-xl font-bold text-slate-700">进度备份</h2>
+        <p className="mt-1 text-base text-slate-500">
+          学习记录只存在当前浏览器里。换电脑、换浏览器或迁移到线上网站时，先导出再在新环境导入即可。
+        </p>
+        <div className="mt-4 flex flex-wrap gap-3">
+          <button
+            onClick={handleExport}
+            className="flex items-center gap-2 rounded-xl border-2 border-teal-500 bg-white px-5 py-3 text-lg font-bold text-teal-600 hover:bg-teal-50"
+          >
+            <Download className="h-5 w-5" />
+            导出进度
+          </button>
+          <button
+            onClick={() => fileRef.current?.click()}
+            disabled={importing}
+            className="flex items-center gap-2 rounded-xl bg-teal-600 px-5 py-3 text-lg font-bold text-white hover:bg-teal-700 disabled:opacity-60"
+          >
+            <Upload className="h-5 w-5" />
+            {importing ? "导入中…" : "导入进度"}
+          </button>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleImportFile(f);
+            }}
+          />
+        </div>
+      </div>
 
       {/* 重置数据（仅当前词库，不影响另一个词库） */}
       <button
