@@ -20,7 +20,7 @@ export interface WordRecord {
   nextReview?: number;
 }
 
-type RecordKey = [Level, string];
+type RecordKey = string;
 
 class WordDatabase extends Dexie {
   records!: Table<WordRecord, RecordKey>;
@@ -45,25 +45,55 @@ class WordDatabase extends Dexie {
             rec.reviewCount = (rec.reviewCount as number) ?? 0;
           });
       });
-    // v3：双词库隔离——复合主键 [level+id]，并给已有记录补 level（默认 senior）
+    // v3：双词库隔离——新增 level 字段与索引（主键仍为 id，初高中 id 前缀不同不会冲突）
     this.version(3)
       .stores({
-        records: "[level+id], level, [level+status], learnedDate, batchId",
+        records: "id, level, status, learnedDate, batchId, [level+status]",
       })
       .upgrade(async (tx) => {
-        const old = (await tx.table("records").toArray()) as WordRecord[];
-        await tx.table("records").clear();
-        for (const rec of old) {
-          await tx.table("records").put({
-            ...rec,
-            level: rec.level ?? "senior",
+        await tx
+          .table("records")
+          .toCollection()
+          .modify((rec: Record<string, unknown>) => {
+            rec.level = rec.level ?? "senior";
           });
-        }
       });
   }
 }
 
 export const db = new WordDatabase();
+
+let dbOpenPromise: Promise<void> | null = null;
+
+/**
+ * 打开数据库。历史版本曾错误地把主键改成复合键（IndexedDB 不支持改主键），
+ * 遇到这种不兼容的旧库时删除重建，避免页面卡死或报错。
+ */
+export async function ensureDb(): Promise<void> {
+  if (typeof window === "undefined") return;
+  if (!dbOpenPromise) {
+    dbOpenPromise = (async () => {
+      try {
+        await db.open();
+      } catch (e) {
+        const name = (e as { name?: string })?.name;
+        if (name === "UpgradeError" || name === "VersionError") {
+          console.warn("[db] 旧数据库结构不兼容，正在重建…");
+          await Dexie.delete("word-learning");
+          await db.open();
+        } else {
+          throw e;
+        }
+      }
+    })();
+  }
+  return dbOpenPromise;
+}
+
+// 其他标签页占用旧连接导致升级被阻塞时，数据库会一直挂起，这里显式提示
+db.on("blocked", () => {
+  console.warn("[db] IndexedDB 被其他标签页占用，请关闭其他页面后刷新");
+});
 
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -85,8 +115,8 @@ export function todayStr(): string {
 }
 
 async function getOrNew(id: string, level: Level): Promise<WordRecord> {
-  const key: RecordKey = [level, id];
-  const existing = await db.records.get(key);
+  await ensureDb();
+  const existing = await db.records.get(id);
   return (
     existing ?? {
       id,
@@ -99,12 +129,13 @@ async function getOrNew(id: string, level: Level): Promise<WordRecord> {
   );
 }
 
-/** 标记为待学习（学前检测打叉，进入 /learn 学习队列） */
-export async function markPendingLearn(id: string, level: Level) {
+/** 标记为待学习（学前检测打叉，进入 /learn 学习队列）；同一次检测共用一个 batchId */
+export async function markPendingLearn(id: string, level: Level, batchId?: number) {
   const rec = await getOrNew(id, level);
   rec.status = "pending_learn";
   rec.learnedDate = todayStr();
   rec.reviewCount = 0;
+  if (batchId !== undefined) rec.batchId = batchId;
   rec.updatedAt = Date.now();
   await db.records.put(rec);
 }
@@ -130,9 +161,10 @@ export async function markLearning(id: string, level: Level) {
 }
 
 /** 标记为已掌握（宝盒绿色箭头 / 学前检测打勾） */
-export async function markMastered(id: string, level: Level) {
+export async function markMastered(id: string, level: Level, batchId?: number) {
   const rec = await getOrNew(id, level);
   rec.status = "mastered";
+  if (batchId !== undefined) rec.batchId = batchId;
   rec.updatedAt = Date.now();
   await db.records.put(rec);
 }
@@ -163,6 +195,7 @@ export async function reviewForgot(id: string, level: Level) {
  * 无 batchId 的老数据按最旧批次（0）处理，会被新批次自动挤出。
  */
 export async function buildReviewPoolIds(level: Level): Promise<string[]> {
+  await ensureDb();
   const records = await db.records.where("level").equals(level).toArray();
   const recentBatches = new Set(
     [...new Set(records.map((r) => r.batchId ?? 0))]
@@ -180,5 +213,6 @@ export async function buildReviewPoolIds(level: Level): Promise<string[]> {
 
 /** 清空当前词库的全部学习记录（不影响另一个词库的进度） */
 export async function clearLevelRecords(level: Level) {
+  await ensureDb();
   await db.records.where("level").equals(level).delete();
 }

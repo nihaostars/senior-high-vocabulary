@@ -9,7 +9,8 @@ body {
 /* 打印 / 另存为 PDF：只保留文章与题目，隐藏导航和各种操作按钮 */
 @media print {
   nav,
-  .no-print {
+  .no-print,
+  .hidden-print {
     display: none !important;
   }
 

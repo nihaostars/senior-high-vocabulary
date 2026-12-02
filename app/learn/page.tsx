@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight } from "lucide-react";
-import { db, markLearning, reviewForgot } from "@/lib/db";
+import { db, ensureDb, markLearning, reviewForgot } from "@/lib/db";
 import { getWordMap, getWordsError, type Word } from "@/lib/words";
 import { playAudio } from "@/lib/speech";
 import { useLevel } from "@/components/useLevel";
@@ -22,7 +22,9 @@ export default function LearnPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [testMarks, setTestMarks] = useState<Record<string, TestMark>>({});
   const [isFinalTest, setIsFinalTest] = useState(false); // 是否处于终极宝盒
-  const [batchId, setBatchId] = useState(0); // 当前组的学习批次
+  // 每个待学词已携带的批次号（来自 /pretest 的整批写入），缺省时才补一个
+  const [batchByWord, setBatchByWord] = useState<Record<string, number>>({});
+  const fallbackBatchRef = useRef(0); // 老数据没有批次时使用的兜底批次
   const [soundOn, setSoundOn] = useState(true);
   const [studyWords, setStudyWords] = useState<Word[] | null>(null);
 
@@ -30,13 +32,19 @@ export default function LearnPage() {
   // 每次最多取 20 个待学词，避免一次性加载过多
   useEffect(() => {
     (async () => {
+      await ensureDb();
       const records = await db.records.where("level").equals(level).toArray();
       const map = getWordMap(level);
-      const list = records
-        .filter((r) => r.status === "pending_learn")
+      const pending = records.filter((r) => r.status === "pending_learn");
+      const list = pending
         .slice(0, 20)
         .map((r) => map.get(r.id))
         .filter((w): w is Word => Boolean(w));
+      // 记录每个词已有的批次号，宝盒阶段沿用，不再重新切批
+      const batches: Record<string, number> = {};
+      for (const r of pending) {
+        if (r.batchId) batches[r.id] = r.batchId;
+      }
       // 切换词库时重置所有视图状态
       setGroupIndex(0);
       setClickStates({});
@@ -44,6 +52,8 @@ export default function LearnPage() {
       setTestMarks({});
       setIsFinalTest(false);
       setView("learn");
+      setBatchByWord(batches);
+      fallbackBatchRef.current = 0;
       setStudyWords(list);
     })();
   }, [level]);
@@ -137,10 +147,14 @@ export default function LearnPage() {
     } else {
       await reviewForgot(word.id, level); // pending_learn -> forgotten -> 进复习池
     }
-    // 当前组的新词赋予本组批次号（混合测试中的旧组词保留原批次）
-    if (currentGroup.some((w) => w.id === word.id)) {
-      await db.records.update([level, word.id], { batchId });
+    // 沿用 /pretest 写入的批次号；老数据没有批次时补一个，宝盒里不再按 5 词切分
+    let bid = batchByWord[word.id];
+    if (!bid) {
+      if (!fallbackBatchRef.current) fallbackBatchRef.current = Date.now();
+      bid = fallbackBatchRef.current;
+      setBatchByWord((prev) => ({ ...prev, [word.id]: bid }));
     }
+    await db.records.update(word.id, { batchId: bid });
   };
 
   const handleContinue = () => {
@@ -315,7 +329,6 @@ export default function LearnPage() {
       <button
         onClick={() => {
           setActiveId(null);
-          setBatchId(Date.now()); // 进入宝盒时为当前组生成批次号
           setView("test");
         }}
         className="rounded-2xl bg-blue-600 py-4 text-2xl font-bold text-white shadow hover:bg-blue-700"

@@ -1,9 +1,16 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
-import { db, type WordRecord } from "@/lib/db";
+import { db, ensureDb, type WordRecord } from "@/lib/db";
 import { getWordMap, type Word } from "@/lib/words";
 import { useLevel } from "@/components/useLevel";
+import type { Level } from "@/lib/level";
+
+/** 当前词库对应的难度描述与题量 */
+const LEVEL_INFO: Record<Level, { label: string; count: number }> = {
+  junior: { label: "初中难度", count: 3 },
+  senior: { label: "高中难度", count: 4 },
+};
 
 interface Question {
   id?: number;
@@ -55,15 +62,20 @@ export default function ReadingPage() {
   const { level } = useLevel();
   const [words, setWords] = useState<Word[] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set()); // 存 word.id
+  const [hasRecentDefault, setHasRecentDefault] = useState(false); // 是否默认勾选了最近一次学习
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+  const [resultLevel, setResultLevel] = useState<Level | null>(null); // 生成时使用的难度
   const [error, setError] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [showAnswers, setShowAnswers] = useState(false);
+  // 仅影响打印/导出，不影响屏幕上的展示
+  const [includeAnswers, setIncludeAnswers] = useState(true);
 
   // 读取当前词库今天学过的词（learning / forgotten），为空则退化为所有学过的词
   useEffect(() => {
     (async () => {
+      await ensureDb();
       const records = await db.records.where("level").equals(level).toArray();
       const map = getWordMap(level);
       const pick = (list: WordRecord[]) =>
@@ -72,13 +84,25 @@ export default function ReadingPage() {
         (r) => r.status === "learning" || r.status === "forgotten"
       );
       const list = active.length > 0 ? pick(active) : pick(records);
+      // 找出最近一次学习批次（batchId 最大），默认勾选该批次的词
+      const maxBatch = records.reduce((m, r) => Math.max(m, r.batchId ?? 0), 0);
+      const batchById = new Map(records.map((r) => [r.id, r.batchId ?? 0]));
+      const defaultIds =
+        maxBatch > 0
+          ? list.filter((w) => batchById.get(w.id) === maxBatch).map((w) => w.id)
+          : [];
       // 切换词库时清空旧结果
       setResult(null);
+      setResultLevel(null);
       setError(null);
       setAnswers({});
       setShowAnswers(false);
       setWords(list);
-      setSelected(new Set(list.map((w) => w.id))); // 默认全选，最省操作
+      // 有最近批次就只勾选它；没有批次数据（老数据）时退化为全选
+      setHasRecentDefault(defaultIds.length > 0);
+      setSelected(
+        new Set(defaultIds.length > 0 ? defaultIds : list.map((w) => w.id))
+      );
     })();
   }, [level]);
 
@@ -112,13 +136,14 @@ export default function ReadingPage() {
       const res = await fetch("/api/generate-reading", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ words: selectedWords.map((w) => w.word) }),
+        body: JSON.stringify({ words: selectedWords.map((w) => w.word), level }),
       });
       const data = await res.json();
       if (!res.ok) {
         setError(data?.error ?? "生成失败，请稍后重试");
       } else {
         setResult(data as Result);
+        setResultLevel(level);
       }
     } catch (e) {
       setError(`网络请求失败：${e instanceof Error ? e.message : String(e)}`);
@@ -161,6 +186,12 @@ ${q.options.map((o) => `<p class="opt">${escapeHtml(o)}</p>`).join("\n")}`;
       )
       .join("\n");
 
+    // 仅在勾选「包含答案与解析」时才拼进文档
+    const answersSection = includeAnswers
+      ? `<p class="section">三、答案与解析</p>
+${answersHtml}`
+      : "";
+
     const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head>
 <meta charset="utf-8" />
@@ -186,8 +217,7 @@ ${q.options.map((o) => `<p class="opt">${escapeHtml(o)}</p>`).join("\n")}`;
 ${paragraphs}
 <p class="section">二、阅读理解</p>
 ${questionsHtml}
-<p class="section">三、答案与解析</p>
-${answersHtml}
+${answersSection}
 </body>
 </html>`;
 
@@ -200,6 +230,29 @@ ${answersHtml}
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
+  };
+
+  /** 打印/存为PDF：不勾选「包含答案与解析」时，打印期间隐藏答案区块 */
+  const handlePrint = () => {
+    const doPrint = () => {
+      const el = document.getElementById("answer-section");
+      if (el && !includeAnswers) el.classList.add("hidden-print");
+      const restore = () => {
+        el?.classList.remove("hidden-print");
+        window.removeEventListener("afterprint", restore);
+      };
+      // 关闭打印对话框后恢复屏幕显示
+      window.addEventListener("afterprint", restore);
+      window.print();
+    };
+
+    // 需要答案但屏幕上是折叠状态：先展开，等渲染完成再打印
+    if (includeAnswers && !showAnswers) {
+      setShowAnswers(true);
+      requestAnimationFrame(() => requestAnimationFrame(doPrint));
+      return;
+    }
+    doPrint();
   };
 
   return (
@@ -226,21 +279,33 @@ ${answersHtml}
                 <h2 className="text-xl font-bold text-slate-700">今日短文</h2>
                 <p className="mt-1 text-base text-slate-400">
                   {result.genre ?? "—"} ｜ 约 {countWords(result.article)} 词
+                  {resultLevel && ` ｜ ${LEVEL_INFO[resultLevel].label}`}
                 </p>
               </div>
-              <div className="no-print flex gap-2">
-                <button
-                  onClick={handleExportWord}
-                  className="rounded-xl border border-emerald-600 px-3 py-2 text-base font-bold text-emerald-700 hover:bg-emerald-50"
-                >
-                  导出 Word
-                </button>
-                <button
-                  onClick={() => window.print()}
-                  className="rounded-xl border border-slate-300 px-3 py-2 text-base font-bold text-slate-600 hover:bg-slate-50"
-                >
-                  打印/存为PDF
-                </button>
+              <div className="no-print flex flex-col items-end gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-base font-semibold text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={includeAnswers}
+                    onChange={(e) => setIncludeAnswers(e.target.checked)}
+                    className="h-5 w-5 accent-emerald-600"
+                  />
+                  包含答案与解析
+                </label>
+                <div className="flex gap-2">
+                  <button
+                    onClick={handleExportWord}
+                    className="rounded-xl border border-emerald-600 px-3 py-2 text-base font-bold text-emerald-700 hover:bg-emerald-50"
+                  >
+                    导出 Word
+                  </button>
+                  <button
+                    onClick={handlePrint}
+                    className="rounded-xl border border-slate-300 px-3 py-2 text-base font-bold text-slate-600 hover:bg-slate-50"
+                  >
+                    打印/存为PDF
+                  </button>
+                </div>
               </div>
             </div>
             <p className="text-lg leading-8 text-slate-800">
@@ -291,7 +356,7 @@ ${answersHtml}
               查看答案与解析
             </button>
           ) : (
-            <div className="rounded-2xl bg-white p-6 shadow print:shadow-none">
+            <div id="answer-section" className="rounded-2xl bg-white p-6 shadow print:shadow-none">
               <h2 className="mb-3 text-xl font-bold text-slate-700">答案与解析</h2>
               <p className="mb-4 text-lg font-bold text-emerald-700">
                 {result.questions
@@ -334,6 +399,12 @@ ${answersHtml}
           </button>
         </div>
 
+        {hasRecentDefault && (
+          <p className="mb-3 text-base text-teal-700">
+            已默认勾选最近一次学习的单词，可随意调整
+          </p>
+        )}
+
         {words === null && <p className="text-lg text-slate-400">加载中…</p>}
         {words?.length === 0 && (
           <p className="text-lg text-slate-400">
@@ -364,6 +435,9 @@ ${answersHtml}
       {/* 底部悬浮按钮 */}
       <div className="no-print fixed bottom-0 left-0 right-0 border-t border-slate-100 bg-white/95 p-4 shadow-lg backdrop-blur">
         <div className="mx-auto max-w-3xl">
+          <p className="mb-2 text-center text-base font-semibold text-slate-400">
+            当前生成：{LEVEL_INFO[level].label}（{LEVEL_INFO[level].count} 道题）
+          </p>
           <button
             onClick={handleGenerate}
             disabled={loading}

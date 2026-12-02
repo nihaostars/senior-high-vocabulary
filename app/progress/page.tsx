@@ -1,12 +1,75 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { db, clearLevelRecords, todayStr, type WordRecord, type WordStatus } from "@/lib/db";
+import { db, ensureDb, clearLevelRecords, todayStr, type WordRecord, type WordStatus } from "@/lib/db";
 import { getWords, getWordMap, type Word } from "@/lib/words";
 import { playAudio } from "@/lib/speech";
 import { useLevel } from "@/components/useLevel";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronUp, Download } from "lucide-react";
+
+type ExportType = "en" | "zh" | "both";
+
+const EXPORT_LABELS: Record<ExportType, { title: string; left: string; right: string }> = {
+  en: { title: "纯英文", left: "英文单词", right: "中文释义（默写）" },
+  zh: { title: "纯中文", left: "中文释义", right: "英文单词（默写）" },
+  both: { title: "中英对照", left: "英文单词", right: "中文释义" },
+};
+
+function escapeHtml(s: string) {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/\n/g, "<br/>");
+}
+
+/** 将一个批次的单词导出为 Word 表格（.doc），type 决定三列内容组合 */
+function downloadWord(words: Word[], type: ExportType, batchIndex: number) {
+  const cfg = EXPORT_LABELS[type];
+  const rows = words
+    .map((w) => {
+      const left = type === "zh" ? w.meaning : w.word;
+      const right = type === "both" ? w.meaning : "";
+      return `<tr><td>${escapeHtml(left)}</td><td>${escapeHtml(right)}</td></tr>`;
+    })
+    .join("\n");
+
+  const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title>${cfg.title}</title>
+<style>
+@page { size: A4; margin: 2cm; }
+body { font-family: "Times New Roman", SimSun, serif; }
+h1 { font-size: 20px; text-align: center; margin-bottom: 16px; }
+table { width: 100%; border-collapse: collapse; text-align: center; }
+td { border: 1px solid black; padding: 10px; font-size: 16px; }
+td.head { background: #f2f2f2; font-weight: bold; }
+</style>
+</head>
+<body>
+<h1>第 ${batchIndex} 次学习 · ${cfg.title}默写表</h1>
+<table>
+<tr><td class="head">${cfg.left}</td><td class="head">${cfg.right}</td></tr>
+${rows}
+</table>
+</body>
+</html>`;
+
+  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const blob = new Blob(["\ufeff", html], {
+    type: "application/msword;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${cfg.title}_第${batchIndex}次学习_${date}.doc`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
 
 interface BatchGroup {
   batchId: number; // 0 表示历史学习（老数据无批次）
@@ -65,6 +128,7 @@ export default function ProgressPage() {
   // 实时读取当前词库的 IndexedDB，聚合看板数据 + 按 batchId 分组
   const data = useLiveQuery(
     async () => {
+      await ensureDb();
       const records = await db.records.where("level").equals(level).toArray();
       const today = todayStr();
       const stats = {
@@ -100,6 +164,7 @@ export default function ProgressPage() {
   };
 
   const groups = data?.groups;
+  const wordMap = useMemo(() => getWordMap(level), [level]);
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-6 py-6">
@@ -150,7 +215,14 @@ export default function ProgressPage() {
 
       {groups?.map((g, i) => {
         const isOpen = openBatch === g.batchId;
-        const title = g.batchId === 0 ? "历史学习" : `第 ${i + 1} 次学习`;
+        const isHistory = g.batchId === 0;
+        // 列表已按 batchId 降序，第 1 条即最近一次学习
+        const title = isHistory
+          ? "历史学习"
+          : `第 ${i + 1} 次学习${i === 0 ? "（最近）" : ""}`;
+        const dateText = isHistory
+          ? ""
+          : new Date(g.batchId).toLocaleDateString("zh-CN");
         return (
           <div key={g.batchId} className="overflow-hidden rounded-2xl bg-white shadow">
             <button
@@ -161,6 +233,7 @@ export default function ProgressPage() {
                 <p className="text-xl font-bold text-slate-800">{title}</p>
                 <p className="mt-1 text-base text-slate-500">
                   本组共 {g.records.length} 词，已掌握 {g.mastered} 词
+                  {dateText && ` ｜ ${dateText}`}
                 </p>
               </div>
               {isOpen ? (
@@ -174,6 +247,25 @@ export default function ProgressPage() {
                 {g.records.map((r) => (
                   <WordRow key={r.id} record={r} level={level} />
                 ))}
+
+                {/* 导出该批次的默写表 */}
+                <div className="mt-2 flex flex-wrap gap-2 border-t border-slate-100 pt-3">
+                  {(["en", "zh", "both"] as const).map((t) => (
+                    <button
+                      key={t}
+                      onClick={() => {
+                        const ws = g.records
+                          .map((r) => wordMap.get(r.id))
+                          .filter((w): w is Word => Boolean(w));
+                        downloadWord(ws, t, i + 1);
+                      }}
+                      className="flex items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-base font-bold text-slate-600 hover:bg-slate-100"
+                    >
+                      <Download className="h-4 w-4" />
+                      导出{EXPORT_LABELS[t].title}表
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </div>

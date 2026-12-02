@@ -9,32 +9,37 @@ interface Question {
   explanation: string;
 }
 
-export async function POST(req: Request) {
-  const apiKey = process.env.DEEPSEEK_API_KEY;
-  if (!apiKey || apiKey === "sk-xxxxxx") {
-    return NextResponse.json(
-      { error: "服务端未配置 DEEPSEEK_API_KEY，请在 .env.local 中填写后重启开发服务器" },
-      { status: 500 }
-    );
-  }
+type Level = "senior" | "junior";
 
-  // 接收前端传来的单词数组
-  let words: string[] = [];
-  try {
-    const body = await req.json();
-    if (Array.isArray(body?.words)) {
-      words = body.words.filter(
-        (w: unknown): w is string => typeof w === "string" && w.trim().length > 0
-      );
+/** 初高中使用不同的出题难度与题量 */
+function buildSystemPrompt(level: Level, words: string): string {
+  if (level === "junior") {
+    return `你是一位初中英语老师。请用以下单词写一篇初中水平的英语短文。
+要求：
+1. 词数控制在 100 到 150 词之间。
+2. 体裁为记叙文或简单的说明文，多用简单句，尽量避免超纲词汇（提供的生词除外）。
+3. 根据文章内容自然生成 3 道单项选择题（A/B/C/D）。题型以细节理解为主。
+4. 题目难度贴近中考基础题或初一初二期末难度。
+5. 返回结果必须严格遵循以下 JSON 格式，不要包含任何 Markdown 标记：
+{
+  "article": "英文文章内容",
+  "genre": "记叙文/说明文",
+  "questions": [
+    {
+      "id": 1,
+      "type": "细节理解",
+      "question": "题干",
+      "options": ["A. xxx", "B. xxx", "C. xxx", "D. xxx"],
+      "answer": "A",
+      "explanation": "中文解析"
     }
-  } catch {
-    return NextResponse.json({ error: "请求格式错误，需要 JSON body" }, { status: 400 });
-  }
-  if (words.length === 0) {
-    return NextResponse.json({ error: "请至少勾选一个单词" }, { status: 400 });
+  ]
+}
+
+需要融入的生词列表：${words}`;
   }
 
-  const systemPrompt = `你是一位资深高中英语教研员。请用以下单词写一篇英语阅读文章。要求：
+  return `你是一位资深高中英语教研员。请用以下单词写一篇英语阅读文章。要求：
 
 1. 词数严格控制在 200 到 400 词之间。
 2. 体裁请从[记叙文, 说明文, 议论文]中随机选择一种。
@@ -57,7 +62,37 @@ export async function POST(req: Request) {
   ]
 }
 
-需要融入的生词列表：${words.join(", ")}`;
+需要融入的生词列表：${words}`;
+}
+
+export async function POST(req: Request) {
+  const apiKey = process.env.DEEPSEEK_API_KEY;
+  if (!apiKey || apiKey === "sk-xxxxxx") {
+    return NextResponse.json(
+      { error: "服务端未配置 DEEPSEEK_API_KEY，请在 .env.local 中填写后重启开发服务器" },
+      { status: 500 }
+    );
+  }
+
+  // 接收前端传来的单词数组与词库级别
+  let words: string[] = [];
+  let level: Level = "senior";
+  try {
+    const body = await req.json();
+    if (Array.isArray(body?.words)) {
+      words = body.words.filter(
+        (w: unknown): w is string => typeof w === "string" && w.trim().length > 0
+      );
+    }
+    level = body?.level === "junior" ? "junior" : "senior";
+  } catch {
+    return NextResponse.json({ error: "请求格式错误，需要 JSON body" }, { status: 400 });
+  }
+  if (words.length === 0) {
+    return NextResponse.json({ error: "请至少勾选一个单词" }, { status: 400 });
+  }
+
+  const systemPrompt = buildSystemPrompt(level, words.join(", "));
 
   try {
     const res = await fetch("https://api.deepseek.com/chat/completions", {

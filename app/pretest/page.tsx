@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { db, markPendingLearn, markMastered } from "@/lib/db";
+import { db, ensureDb, markPendingLearn, markMastered } from "@/lib/db";
 import { getWords, getWordsError, sampleRandom, type Word } from "@/lib/words";
 import { playAudio } from "@/lib/speech";
 import { useLevel } from "@/components/useLevel";
@@ -15,6 +15,7 @@ export default function PretestPage() {
   const router = useRouter();
   const { level } = useLevel();
   const [list, setList] = useState<Word[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [marks, setMarks] = useState<Record<string, Mark>>({});
   // 每个单词的三态：0 仅英文 -> 1 仅英文+发音 -> 2 英文+释义+发音 -> 0
   const [clickStates, setClickStates] = useState<Record<string, number>>({});
@@ -22,16 +23,34 @@ export default function PretestPage() {
 
   // 词汇池：仅取当前词库中 IndexedDB 完全没有记录的新词，随机抽 50 个
   useEffect(() => {
+    let cancelled = false;
+    setLoadError(null);
+    setList(null);
     (async () => {
-      const records = await db.records.where("level").equals(level).toArray();
-      const hasRecord = new Set(records.map((r) => r.id));
-      const fresh = getWords(level).filter((w) => !hasRecord.has(w.id));
-      // 切换词库时清空旧选择
-      setMarks({});
-      setClickStates({});
-      // 部分洗牌抽样：只随机取 50 个，不全量打乱、不全量渲染
-      setList(sampleRandom(fresh, SAMPLE_COUNT));
+      try {
+        await ensureDb();
+        const records = await Promise.race([
+          db.records.where("level").equals(level).toArray(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("读取 IndexedDB 超时")), 8000)
+          ),
+        ]);
+        if (cancelled) return;
+        const hasRecord = new Set(records.map((r) => r.id));
+        const fresh = getWords(level).filter((w) => !hasRecord.has(w.id));
+        // 切换词库时清空旧选择
+        setMarks({});
+        setClickStates({});
+        // 部分洗牌抽样：只随机取 50 个，不全量打乱、不全量渲染
+        setList(sampleRandom(fresh, SAMPLE_COUNT));
+      } catch (e) {
+        if (cancelled) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [level]);
 
   const handleMark = (word: Word, mark: Exclude<Mark, null>) => {
@@ -42,16 +61,17 @@ export default function PretestPage() {
     }));
   };
 
-  // 提交时批量写入：打叉 -> pending_learn，打勾 -> mastered
+  // 提交时批量写入：本次检测的所有标记词共用一个批次 ID
   const handleSubmit = async () => {
     if (submitting) return;
     setSubmitting(true);
+    const batchId = Date.now();
     for (const word of list ?? []) {
       const mark = marks[word.id];
       if (mark === "unknown") {
-        await markPendingLearn(word.id, level);
+        await markPendingLearn(word.id, level, batchId);
       } else if (mark === "know") {
-        await markMastered(word.id, level);
+        await markMastered(word.id, level, batchId);
       }
     }
     router.push("/learn");
@@ -64,6 +84,20 @@ export default function PretestPage() {
       <p className="py-20 text-center text-xl font-bold text-red-500">
         {wordsError}
       </p>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="py-20 text-center">
+        <p className="text-xl font-bold text-red-500">加载失败：{loadError}</p>
+        <button
+          onClick={() => window.location.reload()}
+          className="mt-6 rounded-xl bg-blue-600 px-6 py-3 text-xl font-bold text-white hover:bg-blue-700"
+        >
+          重新加载
+        </button>
+      </div>
     );
   }
 
